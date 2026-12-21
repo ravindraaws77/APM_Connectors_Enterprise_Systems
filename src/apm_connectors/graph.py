@@ -56,6 +56,13 @@ class RunOutcome:
     final_result: dict[str, Any] | None
 
 
+class ActionInProgress(RuntimeError):
+    """start_action was called for a process_id whose previous write is
+    still waiting for a decision. Proposing another one would move the
+    paused thread on to the new write, so a decision a human makes about
+    the first would land on the second. The API answers 409."""
+
+
 def _config(process_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": process_id}}
 
@@ -72,6 +79,14 @@ def _propose_node(state_store: StateStore):
         if not proposed:
             return {"pending_action_id": None}
 
+        # A caller may reuse one process_id for several writes in turn
+        # (docs/api-contract.md suggests it, to group a business case's
+        # audit trail). The status row still holds the previous write's
+        # outcome; left there, `GET /processes/{id}/status` would report
+        # this new, undecided write as already executed. Status is only
+        # ever set once a write resolves, so clearing it here restores
+        # "no status = still waiting" for the new one.
+        state_store.clear_status(process_id)
         action_record = state_store.add_pending_action(
             process_id=process_id,
             tool=proposed["tool"],
@@ -138,12 +153,27 @@ def _execute_node(tools: dict[str, BaseTool], state_store: StateStore):
         try:
             action_result = method(process_id, dry_run=False, **proposed["payload"])
         except Exception as exc:
+            # Finish the graph with a "failed" outcome instead of
+            # re-raising. A node that raises leaves the thread checkpointed
+            # *before* execute, still holding the approved decision, so
+            # any later Command(resume=...) on this id -- even a
+            # rejection -- would run the write again. It also never set a
+            # status, so a caller polling GET /processes/{id}/status saw
+            # "still waiting" forever. The decision route turns this
+            # outcome back into a 502 for whoever just decided.
             tool.record_failure(
                 process_id,
                 f"{proposed['description']} failed: {exc}",
                 {"method": proposed["method"], "payload": proposed["payload"]},
             )
-            raise
+            outcome = {
+                "executed": False,
+                "reason": "failed",
+                "description": proposed["description"],
+                "error": str(exc),
+            }
+            state_store.set_status(process_id, stage="failed", result=outcome)
+            return {"result": outcome}
         outcome = {
             "executed": action_result.executed,
             "description": action_result.description,
@@ -198,6 +228,11 @@ def start_action(
     — carried onto the pending action record and its audit event, and
     into the pending_action a human reviews, so they see who's asking.
     """
+    if graph.get_state(_config(process_id)).next:
+        raise ActionInProgress(
+            f"process {process_id!r} already has a write waiting for a decision; "
+            "decide it first, or propose this one under a different process_id"
+        )
     proposed_action = {"tool": tool, "method": method, "description": description, "payload": payload}
     initial_state: GraphState = {
         "process_id": process_id,

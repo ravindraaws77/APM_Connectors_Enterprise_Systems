@@ -639,3 +639,58 @@ def test_read_route_failure_is_logged_as_action_failed(tmp_path: Path) -> None:
     events = store.list_events("order-22")
     failed_event = next(e for e in events if e["event_type"] == "action_failed")
     assert "simulated API failure" in failed_event["summary"]
+
+
+def test_failed_write_still_answers_502_and_reports_failed_status(tmp_path: Path) -> None:
+    """An approved write whose connector raises: the approver still gets
+    a 502, and GET /processes/{id}/status now says "failed" instead of
+    404ing forever (which a poller read as "still waiting")."""
+    store = StateStore(tmp_path / "state.json")
+    tools = {"gmail": GmailTool(store, BrokenGmailClient())}
+    action_graph = build_action_graph(tools, store, checkpointer=MemorySaver())
+    app = create_app()
+    app.dependency_overrides[get_tools] = lambda: tools
+    app.dependency_overrides[get_action_graph] = lambda: action_graph
+    app.dependency_overrides[get_state_store] = lambda: store
+    client = TestClient(app)
+
+    client.post(
+        "/tools/gmail/send",
+        json={"process_id": "order-30", "to": "customer@realcorp.io", "subject": "Update", "body": "Hi."},
+    )
+    assert client.get("/processes/order-30/status").status_code == 404
+
+    decide = client.post("/tools/actions/order-30/decision", json={"approved": True})
+    assert decide.status_code == 502
+    assert "simulated API failure" in decide.json()["detail"]
+
+    status = client.get("/processes/order-30/status")
+    assert status.status_code == 200
+    assert status.json()["result"]["executed"] is False
+    assert status.json()["result"]["reason"] == "failed"
+
+
+def test_second_write_under_a_waiting_process_id_returns_409(tmp_path: Path) -> None:
+    client, store, gmail_client, _, _, _, _ = _client(tmp_path)
+    body = {"process_id": "order-31", "to": "customer@realcorp.io", "subject": "Update", "body": "Hi."}
+
+    assert client.post("/tools/gmail/send", json=body).status_code == 200
+    second = client.post("/tools/gmail/send", json={**body, "subject": "Another"})
+
+    assert second.status_code == 409
+    assert len(store.list_pending_actions("order-31")) == 1
+    assert gmail_client.sent == []
+
+
+def test_status_route_404s_again_while_a_reused_process_ids_next_write_waits(tmp_path: Path) -> None:
+    client, store, gmail_client, _, _, _, _ = _client(tmp_path)
+    send = {"process_id": "order-32", "to": "customer@realcorp.io", "subject": "Update", "body": "Hi."}
+
+    client.post("/tools/gmail/send", json=send)
+    client.post("/tools/actions/order-32/decision", json={"approved": True})
+    assert client.get("/processes/order-32/status").json()["result"]["executed"] is True
+
+    client.post("/tools/gmail/send", json={**send, "subject": "Follow-up"})
+
+    assert client.get("/processes/order-32/status").status_code == 404
+    assert len(gmail_client.sent) == 1

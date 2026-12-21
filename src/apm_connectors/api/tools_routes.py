@@ -63,7 +63,7 @@ from apm_connectors.api.schemas import (
     SalesforceReadRequest,
     SalesforceUpdateRequest,
 )
-from apm_connectors.graph import resume_process, start_action
+from apm_connectors.graph import ActionInProgress, resume_process, start_action
 from apm_connectors.tools.base import BaseTool
 
 router = APIRouter(prefix="/tools", tags=["tools"], dependencies=[Depends(require_caller)])
@@ -97,6 +97,8 @@ def _propose(
         outcome = start_action(
             graph, process_id, tool=tool, method=method, description=description, payload=payload, proposed_by=caller
         )
+    except ActionInProgress as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise upstream_error(exc) from exc
     return to_response(outcome)
@@ -470,4 +472,10 @@ def decide_action(
         outcome = resume_process(graph, action_id, approved=body.approved, decided_by=caller)
     except Exception as exc:
         raise upstream_error(exc) from exc
+    result = outcome.final_result or {}
+    if result.get("reason") == "failed":
+        # The graph finished cleanly with a recorded failure (see
+        # graph.py's execute_node); the approver still gets the same 502
+        # a failed write always produced.
+        raise upstream_error(RuntimeError(result.get("error") or "write failed"))
     return to_response(outcome)

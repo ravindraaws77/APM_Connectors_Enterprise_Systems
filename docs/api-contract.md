@@ -51,7 +51,13 @@ Wherever `uvicorn apm_connectors.api.app:app` is running, e.g.
     recorded — a write call that 503s creates no pending action.
   - `502` — the tool call itself failed (a network error, an exhausted
     retry, an upstream API error). `detail` carries a readable message;
-    the server logs the full traceback.
+    the server logs the full traceback. On the decision route this means
+    the write was approved but failed when run; the action is then
+    finished (see "Outcome status" below), and deciding it again never
+    retries it.
+  - `409` — a write route was called with a `process_id` whose previous
+    write is still waiting for a decision. Decide that one first, or
+    use another `process_id`. Nothing new is recorded.
   - `422` — the request body didn't match the schema (standard FastAPI
     validation).
   - `401` — only once auth is enabled (see below): a missing or invalid
@@ -232,6 +238,30 @@ null`):
 
 On rejection: `final_result: {"executed": false, "reason": "rejected"}`
 — nothing was sent/created/written.
+
+If the approved write fails when it runs, the decision call answers
+`502`, and the recorded outcome is `{"executed": false, "reason":
+"failed", "description": …, "error": …}`. The action is finished: a
+second decision on the same `action_id` returns that outcome and runs
+nothing.
+
+### Outcome status (`GET /processes/{action_id}/status`)
+
+How a caller that doesn't hold the decision response (a poller, say)
+finds out what happened to a write:
+
+- `404` — no outcome yet: the write is still waiting for a decision.
+- `200` with `result` — the write is resolved. `result` is the same
+  object as the decision's `final_result`: `executed: true` (done),
+  `reason: "rejected"`, `reason: "failed"`, or `executed: false` with no
+  reason (approved, but the connector declined to run it — for example
+  Gmail refusing an `example.com` recipient; `description` says why).
+
+Proposing a new write under a `process_id` clears that id's previous
+outcome, so the status route goes back to `404` until the new write is
+decided. Reusing one `process_id` across a case's writes, one after
+another, is therefore safe to poll; the audit history keeps every
+write.
 
 ## Worked example (Gmail send)
 

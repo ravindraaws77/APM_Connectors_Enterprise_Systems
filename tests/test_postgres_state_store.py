@@ -57,6 +57,17 @@ def test_status_roundtrip(store: PostgresStateStore) -> None:
     assert processes[0]["process_id"] == "order-1"
 
 
+
+def test_clear_status_removes_only_the_status_row(store: PostgresStateStore) -> None:
+    store.set_status("order-1", stage="done", result={"executed": True})
+    store.log_event("order-1", "gmail", "action_executed", "sent")
+
+    store.clear_status("order-1")
+    store.clear_status("never-existed")  # no error for an unknown id
+
+    assert store.get_status("order-1") is None
+    assert len(store.list_events("order-1")) == 1
+
 def test_audit_log(store: PostgresStateStore) -> None:
     store.log_event("order-1", "gmail", "read", "Checked inbox for order-1")
     store.log_event("order-1", "gmail", "read", "Checked inbox again")

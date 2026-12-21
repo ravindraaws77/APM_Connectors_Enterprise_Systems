@@ -158,6 +158,10 @@ class PostgresStateStore:
             ).fetchone()
         return _process_row_to_dict(row)
 
+    def clear_status(self, process_id: str) -> None:
+        with self._connection() as conn:
+            conn.execute("DELETE FROM apm_processes WHERE process_id = %s", (process_id,))
+
     def list_processes(self) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(

@@ -99,6 +99,13 @@ class StateStore:
             self._write(data)
             return process
 
+    def clear_status(self, process_id: str) -> None:
+        """Forget a process's last outcome -- see StateStoreProtocol.clear_status."""
+        with self._lock:
+            data = self._read()
+            if data["processes"].pop(process_id, None) is not None:
+                self._write(data)
+
     def list_processes(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._read()["processes"].values())
@@ -245,6 +252,14 @@ class StateStoreProtocol(Protocol):
     def get_status(self, process_id: str) -> dict[str, Any] | None: ...
 
     def set_status(self, process_id: str, **fields: Any) -> dict[str, Any]: ...
+
+    def clear_status(self, process_id: str) -> None:
+        """Remove a process's status row, so `get_status` returns None
+        again. The action graph calls this when a new write is proposed
+        under a process_id that already has an outcome, so a caller
+        polling `GET /processes/{id}/status` never mistakes the previous
+        write's result for the new one's. The audit log is untouched."""
+        ...
 
     def list_processes(self) -> list[dict[str, Any]]: ...
 
