@@ -636,6 +636,43 @@ research agent, and AWS deployment. Personal notes never enter the
 repo; tests use synthetic data. The design lives in the owner's private
 notes; start date to decide (January, or Saturdays during the sprint).
 
+## Phase 9 — gaps against a reference LLM service architecture
+
+Source: a review (Dec 2026) of both repos against a reference
+architecture slide, "The Picture: an ordinary distributed service with
+one strange component". It runs one request through gateway/AuthN,
+input guardrails, an intent router, a context builder, a model gateway,
+the LLM, tool and workflow runtimes, validation, response synthesis and
+output guardrails, with tracing, evaluation, cost control and caching
+across all of them.
+
+APM matches or goes further than the reference on the intent router
+(the Supervisor's confidence + calibration loop), the tool runtime
+(this repo) and the workflow runtime (case graphs on Postgres). It is
+weakest before the LLM: there is no model gateway and no input-guardrails
+step, and tracing and caching are thin. The reference has no human
+approval step at all; APM's approval gate before every external write
+stays as it is.
+
+| ID | Workstream | What it means for APM | Where | When |
+| --- | --- | --- | --- | --- |
+| W1 | Model gateway | One module every LLM call goes through. It resolves the model per purpose (router, business agents, RAG, extraction) from `load_settings()`, adds prompt caching for the repeated system prompts and `policy.yaml` text, retries overload/5xx errors with backoff and then switches to a pre-chosen backup model, and adds up `total_cost_usd` per `case_id`. The Agent SDK `query()` runs a subprocess, so for that path the gateway owns config and metrics only; the Messages API calls in `rag/` and `document_extraction/` go through it fully. `rag/` stays framework-free and gets the gateway as a plain callable. Done when every call site reads its model and budget from the gateway, `sdk_metrics` logs show cache-read tokens, and the backup model has passed the routing and RAG evals (a fallback model is a model change). | apm_orchestrator (new gateway module, `config.py`, `sdk_metrics.py`) | Not yet scheduled; goes first because it is testable offline and W2's model spans come from it |
+| W2 | Tracing with OpenTelemetry | Spans from Supervisor → agent → this repo's API → the external system, linked by `traceparent`, with `case_id` as a span attribute. D2 (context snapshot) and D3 (failures as data) become span attributes and events rather than separate stores. Done when one renewal case shows as a single trace from routing to the approved write, across both repos. | Both repos (this repo's request middleware in `api/app.py`) | Build schedule row "Mar – mid Apr" (already lists OpenTelemetry tracing); Phase 3 observability |
+| W3 | Input guardrails step | One step in front of the Supervisor and at A2A entry: cap request size, redact PII before `SupervisorRoutingLog` stores the prompt, and wrap inbound email/document text in untrusted-data tags before any agent sees it. Gives Phase 4's "prompt-injection defences at every agent handoff" a single home. Done when the routing log holds no raw PII, the existing injection eval cases still pass, and an A2A request over the size cap is refused before any model call. | apm_orchestrator (`supervisor.py`, `a2a_server.py`) | Build schedule row "Feb" (Phase 4 slice) |
+| W4 | Automatic output checks before the human reviewer | Code checks first on every drafted outbound write: the recipient's domain matches the Salesforce account, amounts match the Opportunity, no other account's data appears. Then Phase 7 UC5's shared outbound-message reviewer. The approval gate stays; these checks mean the reviewer sees fewer bad drafts and is less likely to approve on autopilot. Done when a seeded bad draft (wrong domain, wrong amount) is flagged before it reaches the approval queue. | apm_orchestrator case graphs (propose nodes) | With UC5, build-order row 4 (Feb); needs W2 to review what the checks flag |
+| W5 | Gateway hardening | Tool scopes per caller key in `APM_API_KEYS` (a read-only caller can't propose writes), rate limits per caller and per connector (overlaps D6), HTTPS on the ALB, and one key per A2A caller instead of the shared `A2A_API_KEY`. Done when a caller key without a write scope is refused on a write route and the ALB serves HTTPS only. Adding scopes is additive to `docs/api-contract.md` as long as a key with no scopes configured keeps today's full access. | This repo (`api/dependencies.py`, `infra/aws/`) + apm_orchestrator `a2a_server.py` | Build schedule row "mid Apr – Jun" (remaining Phase 3); Phase 4 auth |
+
+**What this phase does not take from the reference:**
+- No caching of Salesforce or Jira reads that drive safety checks
+  (blocker-ticket search, account verification). A stale cache would
+  bring back the silent "no blockers" failure in `apm_orchestrator`'s
+  `CLAUDE.md`. Cache prompts, retrieval results and embeddings only.
+- No authorization or approval inside the orchestrator. The reference
+  puts authZ in the tool runtime; APM enforces it in this separate
+  service, where an agent can't get around it.
+- No model gateway or reasoning in this repo. W1 lives in
+  `apm_orchestrator`, so this repo stays reasoning-free.
+
 ## Rough timeline
 
 Assuming a small team (2-4 engineers) and phases 1-4 overlapping
